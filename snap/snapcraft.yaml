@@ -1,0 +1,135 @@
+name: claude-cowork-linux
+base: core24
+adopt-info: claude-app          # version + grade are set from build-app.sh via craftctl
+summary: Claude Desktop with Cowork (local agent mode) for Linux
+description: |
+  An unofficial, self-contained snap that runs Anthropic's Claude Desktop
+  "Cowork" (local agent) mode on Linux. It downloads the official macOS build
+  at package time, extracts and patches its app.asar for Linux, and bundles
+  its own Electron runtime plus the tools the local agent needs (git, ssh,
+  node, python) so the whole thing runs inside the snap sandbox.
+
+  This is a strictly-confined snap. The Cowork agent clones repositories, edits
+  files, and pushes changes entirely from within the snap's own world. To let
+  it push over SSH and use the system keyring, connect the manual interfaces
+  after install:
+
+      sudo snap connect claude-cowork-linux:ssh-keys
+      sudo snap connect claude-cowork-linux:password-manager-service
+
+  Claude Desktop is proprietary software by Anthropic PBC. This package only
+  provides a Linux compatibility layer; you must accept Anthropic's terms:
+  https://www.anthropic.com/legal/consumer-terms
+
+# Strict confinement: the snap is its own world. The agent operates on files
+# and repos inside the sandbox; host access is mediated by the plugs below.
+confinement: strict
+compression: lzo
+
+# x86_64 only — the upstream DMG and the Electron build we pull are amd64.
+platforms:
+  amd64:
+    build-on: [amd64]
+    build-for: [amd64]
+
+apps:
+  claude-cowork-linux:
+    command: bin/launcher.sh
+    extensions: [gnome]            # GTK/GNOME runtime + desktop wiring for Electron
+    common-id: claude-cowork-linux
+    desktop: usr/share/applications/claude-cowork.desktop
+    environment:
+      # Where the patched app expects its read-only resources to live.
+      CLAUDE_COWORK_RESOURCES: $SNAP/usr/lib/claude-cowork/resources
+      # Make the bundled tools (git, ssh, node, python) the ones the agent uses.
+      PATH: $SNAP/usr/bin:$SNAP/bin:$PATH
+      # Electron sometimes needs this on Wayland sessions; harmless on X11.
+      ELECTRON_OZONE_PLATFORM_HINT: auto
+    plugs:
+      - home                       # read user files the agent works on
+      - removable-media            # work on repos kept on external drives
+      - network                    # git clone/push, Claude API, CLI VM download
+      - network-bind               # local MCP servers / loopback bridges
+      - ssh-keys                   # read ~/.ssh for git push (manual connect)
+      - password-manager-service   # SecretService keyring for Claude creds (manual)
+      - browser-support            # Chromium/Electron process model
+      - audio-playback
+      - desktop
+      - desktop-legacy
+      - wayland
+      - x11
+      - opengl
+      - gsettings
+
+parts:
+  # ----------------------------------------------------------------------
+  # 1. Bundled Electron runtime.
+  #    Pin a version here. The patched app.asar is fairly Electron-version
+  #    tolerant (native modules are stubbed), but if the UI misbehaves try a
+  #    neighbouring major. Keep the version in sync with the URL below.
+  # ----------------------------------------------------------------------
+  electron:
+    plugin: dump
+    source: https://github.com/electron/electron/releases/download/v35.0.0/electron-v35.0.0-linux-x64.zip
+    source-type: zip
+    organize:
+      '*': usr/lib/claude-cowork/electron-dist/
+    stage:
+      - usr/lib/claude-cowork/electron-dist/
+    prime:
+      - usr/lib/claude-cowork/electron-dist/
+
+  # ----------------------------------------------------------------------
+  # 2. The Claude app itself: download DMG, extract + patch app.asar, repack.
+  #    All the heavy lifting lives in build-app.sh (mirrors the AUR PKGBUILD).
+  # ----------------------------------------------------------------------
+  claude-app:
+    after: [electron]
+    plugin: nil
+    source: https://github.com/johnzfitch/claude-cowork-linux.git
+    source-type: git
+    build-environment:
+      - SNAPCRAFT_BUILD_FOR_VERSION: "1"
+    build-packages:
+      - nodejs                     # run fetch-dmg.js
+      - npm                        # install @electron/asar
+      - p7zip-full                 # extract the DMG (7z / 7zz)
+      - python3                    # run enable-cowork.py
+      - curl                       # download the DMG
+      - icnsutils                  # icns2png for the app icon
+      - ca-certificates
+    override-build: |
+      set -eux
+      bash "${CRAFT_PROJECT_DIR}/snap/local/build-app.sh"
+    # Runtime dependencies that live INSIDE the snap so the agent never
+    # reaches for host binaries. The gnome extension provides most GUI libs;
+    # these fill the gaps Electron + the agent toolchain need.
+    stage-packages:
+      - git
+      - openssh-client
+      - ca-certificates
+      - python3
+      - python3-venv
+      - nodejs
+      - libnss3
+      - libnspr4
+      - libgbm1
+      - libasound2t64
+      - libsecret-1-0
+      - libudev1
+      - xdg-utils
+      - zstd
+
+  # ----------------------------------------------------------------------
+  # 3. Launcher + any static files.
+  # ----------------------------------------------------------------------
+  launcher:
+    after: [claude-app]
+    plugin: dump
+    source: snap/local
+    organize:
+      launcher.sh: bin/launcher.sh
+    stage:
+      - bin/launcher.sh
+    prime:
+      - bin/launcher.sh
